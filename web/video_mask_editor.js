@@ -96,6 +96,8 @@ class VideoMaskEditorDialog {
         this.maskDisplayDirty = true;
         this.pendingTargetFrame = null;
         this.isLoadingFrame = false;
+        this.saveTimers = new Map();
+        this.inFlightSaves = new Set();
         this.cachedViewportRect = null;
         this.cachedContainerRect = null;
         
@@ -1325,19 +1327,19 @@ class VideoMaskEditorDialog {
     }
 
     async finishMaskOperation(operation) {
-        if (this.isApplyingOperation) return;
-        this.isApplyingOperation = true;
-        try {
-            if (this.applyToSelection && this.selectedFrames.size > 1) {
+        if (this.applyToSelection && this.selectedFrames.size > 1) {
+            if (this.isApplyingOperation) return;
+            this.isApplyingOperation = true;
+            try {
                 await this.applyOperationToSelectedFrames(operation);
-            } else {
-                this.editedIndices.add(this.currentFrame);
-                this.lastEditWasBatch = false;
-                await this.saveCurrentFrameMask(false);
-                this.updateTrackStrip();
+            } finally {
+                this.isApplyingOperation = false;
             }
-        } finally {
-            this.isApplyingOperation = false;
+        } else {
+            this.editedIndices.add(this.currentFrame);
+            this.lastEditWasBatch = false;
+            this.styleTrackCell(this.currentFrame);
+            this.queueSaveCurrentFrameMask();
         }
     }
 
@@ -1476,7 +1478,7 @@ class VideoMaskEditorDialog {
         this.maskCtx.clearRect(0, 0, this.width, this.height);
         this.maskCtx.drawImage(prevState, 0, 0);
         this.render(true);
-        this.saveCurrentFrameMask(false);
+        this.queueSaveCurrentFrameMask();
     }
     
     redo() {
@@ -1486,7 +1488,7 @@ class VideoMaskEditorDialog {
         this.maskCtx.clearRect(0, 0, this.width, this.height);
         this.maskCtx.drawImage(nextState, 0, 0);
         this.render(true);
-        this.saveCurrentFrameMask(false);
+        this.queueSaveCurrentFrameMask();
     }
     
     applyMaskTranslation(dx, dy) {
@@ -1563,7 +1565,7 @@ class VideoMaskEditorDialog {
         this.editedIndices.add(this.currentFrame);
         this.styleTrackCell(this.currentFrame);
         this.render(true);
-        this.saveCurrentFrameMask(false);
+        this.queueSaveCurrentFrameMask();
     }
     
     clearCurrentMask() {
@@ -1573,7 +1575,7 @@ class VideoMaskEditorDialog {
         this.render(true);
         this.editedIndices.add(this.currentFrame);
         this.styleTrackCell(this.currentFrame);
-        this.saveCurrentFrameMask(false);
+        this.queueSaveCurrentFrameMask();
     }
     
     async resetCurrentFrame() {
@@ -1681,6 +1683,8 @@ class VideoMaskEditorDialog {
         this.backdrop.style.zIndex = "999999";
         
         // Reset state
+        for (const t of this.saveTimers.values()) clearTimeout(t.timer);
+        this.saveTimers.clear();
         this.clearBitmapMap(this.imageCache);
         this.clearBitmapMap(this.maskCanvasCache);
         this.undoStack = [];
@@ -1786,10 +1790,12 @@ class VideoMaskEditorDialog {
     
     close() {
         this.stopPlay();
+        this.flushPendingSaves();
         if (this.backdrop) this.backdrop.style.display = "none";
     }
     
     async onSaveAndContinue() {
+        await this.flushPendingSaves();
         await this.saveCurrentFrameMask(true);
         try {
             await fetch(getApiURL("/video_mask_editor/continue"), {
@@ -1844,59 +1850,98 @@ class VideoMaskEditorDialog {
         this.setLru(this.maskCanvasCache, frameIdx, surface);
     }
 
+    canvasToPngBlob(canvas) {
+        return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    }
+
+    queueSaveCurrentFrameMask() {
+        if (!this.width || !this.height || !this.nodeId || !this.maskCanvas) return;
+        const frameIdx = this.currentFrame;
+        const snapshot = this.cloneMaskSurface();
+        this.setCachedMask(frameIdx, snapshot);
+
+        const existing = this.saveTimers.get(frameIdx);
+        if (existing) clearTimeout(existing.timer);
+        const timer = setTimeout(() => {
+            this.saveTimers.delete(frameIdx);
+            this.uploadMaskCanvas(frameIdx, snapshot, false);
+        }, 120);
+        this.saveTimers.set(frameIdx, { timer, canvas: snapshot });
+    }
+
+    async flushPendingSaves() {
+        const pending = [];
+        for (const [frameIdx, entry] of this.saveTimers.entries()) {
+            clearTimeout(entry.timer);
+            pending.push(this.uploadMaskCanvas(frameIdx, entry.canvas, false));
+        }
+        this.saveTimers.clear();
+        if (pending.length) await Promise.all(pending);
+        if (this.inFlightSaves.size) await Promise.all([...this.inFlightSaves]);
+    }
+    
     async saveCurrentFrameMask(notify = false) {
         if (!this.width || !this.height || !this.nodeId || !this.maskCanvas) return;
-        
-        const copyCanvas = document.createElement("canvas");
-        copyCanvas.width = this.width;
-        copyCanvas.height = this.height;
-        copyCanvas.getContext("2d").drawImage(this.maskCanvas, 0, 0);
-        this.maskCanvasCache.set(this.currentFrame, copyCanvas);
-        
-        const b64 = this.maskCanvas.toDataURL("image/png");
-        
+        const frameIdx = this.currentFrame;
+        const existing = this.saveTimers.get(frameIdx);
+        if (existing) {
+            clearTimeout(existing.timer);
+            this.saveTimers.delete(frameIdx);
+        }
+        const snapshot = this.cloneMaskSurface();
+        this.setCachedMask(frameIdx, snapshot);
+        await this.uploadMaskCanvas(frameIdx, snapshot, notify);
+    }
+
+    async uploadMaskCanvas(frameIdx, canvas, notify = false) {
+        if (!this.nodeId || !canvas) return;
         if (notify && this.btnSave) {
             this.btnSave.innerHTML = "⏳ 正在保存...";
         }
-        
-        try {
-            const resp = await fetch(getApiURL("/video_mask_editor/save_frame"), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    node_id: this.nodeId,
-                    frame_idx: this.currentFrame,
-                    mask_data: b64
-                })
-            });
-            const res = await resp.json();
-            if (res.success) {
-                this.editedIndices = new Set(res.edited_indices);
-                this.updateTrackStrip();
-                if (notify && this.btnSave) {
-                    const origText = "💾 保存编辑";
-                    this.btnSave.style.background = "#238636";
-                    this.btnSave.innerHTML = "✅ 保存成功！";
-                    setTimeout(() => {
-                        if (this.btnSave) {
-                            this.btnSave.style.background = "#1f6feb";
-                            this.btnSave.innerHTML = origText;
-                        }
-                    }, 1500);
+        const task = (async () => {
+            try {
+                const blob = await this.canvasToPngBlob(canvas);
+                const url = getApiURL(`/video_mask_editor/save_frame?node_id=${encodeURIComponent(this.nodeId)}&frame_idx=${frameIdx}`);
+                const resp = await fetch(url, {
+                    method: "POST",
+                    headers: { "Content-Type": "image/png" },
+                    body: blob
+                });
+                const res = await resp.json();
+                if (res.success) {
+                    this.editedIndices = new Set(res.edited_indices);
+                    this.styleTrackCell(frameIdx);
+                    if (notify && this.btnSave) {
+                        const origText = "💾 保存编辑";
+                        this.btnSave.style.background = "#238636";
+                        this.btnSave.innerHTML = "✅ 保存成功！";
+                        setTimeout(() => {
+                            if (this.btnSave) {
+                                this.btnSave.style.background = "#1f6feb";
+                                this.btnSave.innerHTML = origText;
+                            }
+                        }, 1500);
+                    }
+                } else {
+                    console.error("Save frame error:", res.error);
+                    if (notify) {
+                        alert("保存失败: " + (res.error || "服务器错误"));
+                        if (this.btnSave) this.btnSave.innerHTML = "💾 保存编辑";
+                    }
                 }
-            } else {
-                console.error("Save frame error:", res.error);
+            } catch (err) {
+                console.error("Save frame network error:", err);
                 if (notify) {
-                    alert("保存失败: " + (res.error || "服务器错误"));
+                    alert("网络请求失败: " + err.message);
                     if (this.btnSave) this.btnSave.innerHTML = "💾 保存编辑";
                 }
             }
-        } catch (err) {
-            console.error("Save frame network error:", err);
-            if (notify) {
-                alert("网络请求失败: " + err.message);
-                if (this.btnSave) this.btnSave.innerHTML = "💾 保存编辑";
-            }
+        })();
+        this.inFlightSaves.add(task);
+        try {
+            await task;
+        } finally {
+            this.inFlightSaves.delete(task);
         }
     }
     
@@ -1969,8 +2014,11 @@ class VideoMaskEditorDialog {
     async goToFrame(idx) {
         if (idx < 0 || idx >= this.numFrames) return;
         
-        if (this.maskCanvas && this.maskCanvas.width > 0 && this.isDrawing) {
-            await this.saveCurrentFrameMask(false);
+        if (this.isDrawing) {
+            this.isDrawing = false;
+            this.editedIndices.add(this.currentFrame);
+            this.styleTrackCell(this.currentFrame);
+            this.queueSaveCurrentFrameMask();
         }
         
         this.currentFrame = idx;

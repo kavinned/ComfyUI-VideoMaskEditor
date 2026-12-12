@@ -27,9 +27,20 @@ ROOT = Path(__file__).resolve().parents[1]
 class JsonRequest:
     def __init__(self, data):
         self.data = data
+        self.content_type = "application/json"
 
     async def json(self):
         return self.data
+
+
+class BinaryRequest:
+    def __init__(self, query, body, content_type="image/png"):
+        self.rel_url = types.SimpleNamespace(query=query)
+        self._body = body
+        self.content_type = content_type
+
+    async def read(self):
+        return self._body
 
 
 class MaskCacheTests(unittest.IsolatedAsyncioTestCase):
@@ -215,6 +226,38 @@ class MaskCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(top_dir, self.routes.sessions["101"]["disk_cache_dir"])
         self.assertEqual(bottom_masks[0, -1].sum().item(), 0)
         self.assertEqual(generate("Top")[0].sum().item(), 16)
+
+    async def test_binary_save_and_alpha_frame_cache_invalidation(self):
+        self.process("101")
+        # Fetch initial alpha mask + jpeg image (populates byte caches)
+        r_img1 = await self.handlers["frame"](BinaryRequest({"node_id": "101", "frame_idx": "0", "type": "image"}, b""))
+        self.assertEqual(r_img1.status, 200)
+        self.assertIn(0, self.routes.sessions["101"]["jpeg_cache"])
+
+        r_mask1 = await self.handlers["frame"](BinaryRequest(
+            {"node_id": "101", "frame_idx": "0", "type": "mask", "format": "alpha"}, b""
+        ))
+        self.assertEqual(r_mask1.status, 200)
+        decoded1 = Image.open(io.BytesIO(r_mask1.body))
+        self.assertEqual(decoded1.mode, "RGBA")
+        self.assertEqual(decoded1.getpixel((0, 0))[3], 0)
+
+        # Upload binary RGBA PNG (like browser canvas.toBlob)
+        buf = io.BytesIO()
+        Image.new("RGBA", (4, 4), (255, 255, 255, 204)).save(buf, format="PNG")
+        save_resp = await self.handlers["save_frame"](BinaryRequest(
+            {"node_id": "101", "frame_idx": "0"}, buf.getvalue(), "image/png"
+        ))
+        self.assertEqual(save_resp.status, 200)
+        self.assertNotIn(0, self.routes.sessions["101"].get("mask_png_cache", {}))
+        self.assertAlmostEqual(self.routes.sessions["101"]["masks"][0, 0, 0].item(), 204 / 255.0, places=3)
+
+        # Fetch alpha mask again -> must reflect updated alpha (not stale cached 0)
+        r_mask2 = await self.handlers["frame"](BinaryRequest(
+            {"node_id": "101", "frame_idx": "0", "type": "mask", "format": "alpha"}, b""
+        ))
+        decoded2 = Image.open(io.BytesIO(r_mask2.body))
+        self.assertEqual(decoded2.getpixel((0, 0)), (255, 255, 255, 204))
 
 
 if __name__ == "__main__":

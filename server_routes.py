@@ -139,6 +139,22 @@ def tensor_mask_to_alpha_png_bytes(tensor_mask: torch.Tensor) -> bytes:
     Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
+def decode_png_mask_bytes(img_data: bytes, target_shape: tuple[int, int]) -> torch.Tensor:
+    """Decode uploaded PNG bytes (RGBA alpha or grayscale L) to [H, W] float tensor."""
+    pil_img = Image.open(io.BytesIO(img_data))
+    H, W = target_shape
+    if pil_img.mode in ("RGBA", "LA") or "A" in pil_img.getbands():
+        pil_img = pil_img.convert("RGBA")
+        if pil_img.size != (W, H):
+            pil_img = pil_img.resize((W, H), Image.BILINEAR)
+        arr = np.asarray(pil_img, dtype=np.float32)[..., 3] / 255.0
+        return torch.from_numpy(arr.copy())
+    pil_img = pil_img.convert("L")
+    if pil_img.size != (W, H):
+        pil_img = pil_img.resize((W, H), Image.BILINEAR)
+    arr = np.array(pil_img, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr)
+
 def base64_to_tensor_mask(b64_str: str, target_shape: tuple[int, int]) -> torch.Tensor:
     """Convert base64 PNG data url to [H, W] float tensor."""
     if "," in b64_str:
@@ -288,10 +304,18 @@ def register_routes():
 
     async def save_frame(request):
         try:
-            data = await request.json()
-            req_id = str(data.get("node_id", ""))
-            frame_idx = int(data.get("frame_idx", 0))
-            mask_data = data.get("mask_data", "")
+            content_type = getattr(request, "content_type", "") or ""
+            if content_type == "image/png" or content_type == "application/octet-stream":
+                req_id = str(request.rel_url.query.get("node_id", ""))
+                frame_idx = int(request.rel_url.query.get("frame_idx", 0))
+                raw_bytes = await request.read()
+                is_binary = True
+            else:
+                data = await request.json()
+                req_id = str(data.get("node_id", ""))
+                frame_idx = int(data.get("frame_idx", 0))
+                mask_data = data.get("mask_data", "")
+                is_binary = False
             
             node_id, sess = resolve_session(req_id)
             if not sess:
@@ -301,7 +325,10 @@ def register_routes():
                 return web.json_response({"success": False, "error": "Invalid frame index"}, status=400)
                 
             H, W = sess["height"], sess["width"]
-            new_mask = base64_to_tensor_mask(mask_data, (H, W))
+            if is_binary:
+                new_mask = await asyncio.to_thread(decode_png_mask_bytes, raw_bytes, (H, W))
+            else:
+                new_mask = await asyncio.to_thread(base64_to_tensor_mask, mask_data, (H, W))
             try:
                 sess["masks"][frame_idx] = new_mask
             except RuntimeError:

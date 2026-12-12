@@ -85,6 +85,10 @@ class VideoMaskEditorDialog {
         this.maskCanvasCache = new Map();
         this.editedIndices = new Set();
         this.flickerIndices = [];
+
+        // Render scheduling
+        this.renderPending = false;
+        this.maskDisplayDirty = true;
         
         this.createDOM();
         this.setupShortcuts();
@@ -202,17 +206,16 @@ class VideoMaskEditorDialog {
         this.canvasContainer.appendChild(this.videoCanvas);
         this.videoCtx = this.videoCanvas.getContext("2d");
         
-        // Top canvas: mask (editable)
+        // Top canvas: mask (editable, kept GPU-accelerated)
         this.maskCanvas = document.createElement("canvas");
         this.maskCanvas.style.cssText = "position: absolute; top: 0; left: 0;";
         this.canvasContainer.appendChild(this.maskCanvas);
-        this.maskCtx = this.maskCanvas.getContext("2d", { willReadFrequently: true });
+        this.maskCtx = this.maskCanvas.getContext("2d");
 
         this.maskDisplayCanvas = document.createElement("canvas");
         this.maskDisplayCanvas.style.cssText = "position: absolute; top: 0; left: 0; pointer-events: none;";
         this.canvasContainer.appendChild(this.maskDisplayCanvas);
-        this.maskDisplayCtx = this.maskDisplayCanvas.getContext("2d", { willReadFrequently: true });
-        this.maskColorSampler = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        this.maskDisplayCtx = this.maskDisplayCanvas.getContext("2d");
         
         // Cursor preview overlay
         this.cursorCircle = document.createElement("div");
@@ -418,7 +421,7 @@ class VideoMaskEditorDialog {
         `;
         viewSelect.onchange = (e) => {
             this.viewMode = e.target.value;
-            this.render();
+            this.scheduleRender(true);
         };
         viewRow.appendChild(viewSelect);
         settingsGroup.appendChild(viewRow);
@@ -454,7 +457,11 @@ class VideoMaskEditorDialog {
             const v = parseInt(e.target.value);
             this.maskOpacity = v / 100.0;
             opacityRow.querySelector("#vme-opacity-val").textContent = `${v}%`;
-            this.render();
+            if (this.maskDisplayCanvas && this.viewMode === "overlay") {
+                this.maskDisplayCanvas.style.opacity = this.maskOpacity.toString();
+            } else {
+                this.scheduleRender(false);
+            }
         };
 
         const colorControls = colorRow.querySelector("#vme-color-controls");
@@ -468,7 +475,7 @@ class VideoMaskEditorDialog {
                 "--slider-track",
                 `linear-gradient(to right, #000, hsl(${this.maskHue}, 100%, 50%) 50%, #fff)`
             );
-            this.render();
+            this.scheduleRender(true);
         };
         colorRow.querySelector("#vme-brightness-slider").oninput = (e) => {
             this.maskBrightness = parseInt(e.target.value);
@@ -1205,7 +1212,7 @@ class VideoMaskEditorDialog {
         this.maskCtx.restore();
         this.drawPointOnContext(this.operationCtx, x, y, radius);
         
-        this.render();
+        this.scheduleRender(true);
     }
     
     drawLine(x1, y1, x2, y2) {
@@ -1226,7 +1233,7 @@ class VideoMaskEditorDialog {
         this.maskCtx.restore();
         this.drawLineOnContext(this.operationCtx, x1, y1, x2, y2, radius);
         
-        this.render();
+        this.scheduleRender(true);
     }
 
     clearOperationCanvas() {
@@ -1386,50 +1393,53 @@ class VideoMaskEditorDialog {
         this.maskCtx.globalCompositeOperation = this.wandOperation === "erase" ? "destination-out" : "source-over";
         this.maskCtx.drawImage(this.operationCanvas, 0, 0);
         this.maskCtx.restore();
-        this.render();
+        this.render(true);
         await this.finishMaskOperation(this.wandOperation);
+    }
+
+    cloneMaskSurface() {
+        const snap = document.createElement("canvas");
+        snap.width = this.width;
+        snap.height = this.height;
+        snap.getContext("2d").drawImage(this.maskCanvas, 0, 0);
+        return snap;
     }
     
     saveUndoState() {
-        if (!this.width || !this.height || !this.maskCtx) return;
-        const imgData = this.maskCtx.getImageData(0, 0, this.width, this.height);
-        this.undoStack.push(imgData);
+        if (!this.width || !this.height || !this.maskCanvas) return;
+        this.undoStack.push(this.cloneMaskSurface());
         if (this.undoStack.length > 20) this.undoStack.shift();
         this.redoStack = [];
     }
     
     undo() {
         if (this.undoStack.length === 0 || !this.maskCtx) return;
-        const currentData = this.maskCtx.getImageData(0, 0, this.width, this.height);
-        this.redoStack.push(currentData);
+        this.redoStack.push(this.cloneMaskSurface());
         const prevState = this.undoStack.pop();
-        this.maskCtx.putImageData(prevState, 0, 0);
-        this.render();
+        this.maskCtx.clearRect(0, 0, this.width, this.height);
+        this.maskCtx.drawImage(prevState, 0, 0);
+        this.render(true);
         this.saveCurrentFrameMask(false);
     }
     
     redo() {
         if (this.redoStack.length === 0 || !this.maskCtx) return;
-        const currentData = this.maskCtx.getImageData(0, 0, this.width, this.height);
-        this.undoStack.push(currentData);
+        this.undoStack.push(this.cloneMaskSurface());
         const nextState = this.redoStack.pop();
-        this.maskCtx.putImageData(nextState, 0, 0);
-        this.render();
+        this.maskCtx.clearRect(0, 0, this.width, this.height);
+        this.maskCtx.drawImage(nextState, 0, 0);
+        this.render(true);
         this.saveCurrentFrameMask(false);
     }
     
     applyMaskTranslation(dx, dy) {
         if (!this.maskCanvas || !this.maskCtx) return;
         this.lastEditWasBatch = false;
-        const tempCanvas = document.createElement("canvas");
-        tempCanvas.width = this.width;
-        tempCanvas.height = this.height;
-        const tempCtx = tempCanvas.getContext("2d");
-        tempCtx.drawImage(this.maskCanvas, 0, 0);
+        const tempCanvas = this.cloneMaskSurface();
         
         this.maskCtx.clearRect(0, 0, this.width, this.height);
         this.maskCtx.drawImage(tempCanvas, dx, dy);
-        this.render();
+        this.render(true);
         
         this.editedIndices.add(this.currentFrame);
         this.updateTrackStrip();
@@ -1462,8 +1472,8 @@ class VideoMaskEditorDialog {
         const srcCanvas = await this.getOrLoadMaskCanvas(sourceIdx);
         if (srcCanvas && this.maskCtx) {
             this.maskCtx.clearRect(0, 0, this.width, this.height);
-            this.maskCtx.drawImage(srcCanvas, 0, 0);
-            this.render();
+            this.maskCtx.drawImage(srcCanvas, 0, 0, this.width, this.height);
+            this.render(true);
             
             this.editedIndices.add(this.currentFrame);
             this.updateTrackStrip();
@@ -1484,26 +1494,15 @@ class VideoMaskEditorDialog {
         if (!this.maskCtx) return;
         this.lastEditWasBatch = false;
         this.saveUndoState();
-        const imgData = this.maskCtx.getImageData(0, 0, this.width, this.height);
-        const data = imgData.data;
-        const copy = new Uint8Array(data);
-        const w = this.width;
-        const h = this.height;
-        
-        for (let y = 1; y < h - 1; y++) {
-            for (let x = 1; x < w - 1; x++) {
-                const idx = (y * w + x) * 4;
-                let sum = 0;
-                for (let dy = -1; dy <= 1; dy++) {
-                    for (let dx = -1; dx <= 1; dx++) {
-                        sum += copy[((y + dy) * w + (x + dx)) * 4 + 3];
-                    }
-                }
-                data[idx + 3] = sum / 9.0;
-            }
-        }
-        this.maskCtx.putImageData(imgData, 0, 0);
-        this.render();
+        // GPU-accelerated blur via 2D canvas filter
+        const snap = this.cloneMaskSurface();
+        this.maskCtx.clearRect(0, 0, this.width, this.height);
+        this.maskCtx.save();
+        this.maskCtx.filter = "blur(1.2px)";
+        this.maskCtx.drawImage(snap, 0, 0);
+        this.maskCtx.restore();
+        this.editedIndices.add(this.currentFrame);
+        this.render(true);
         this.saveCurrentFrameMask(false);
     }
     
@@ -1511,7 +1510,7 @@ class VideoMaskEditorDialog {
         if (!this.maskCtx) return;
         this.saveUndoState();
         this.maskCtx.clearRect(0, 0, this.width, this.height);
-        this.render();
+        this.render(true);
         this.editedIndices.add(this.currentFrame);
         this.updateTrackStrip();
         this.saveCurrentFrameMask(false);
@@ -1874,25 +1873,33 @@ class VideoMaskEditorDialog {
         
         this.undoStack = [];
         this.redoStack = [];
-        this.render();
+        this.render(true);
+    }
+
+    scheduleRender(maskDirty = true) {
+        if (maskDirty) this.maskDisplayDirty = true;
+        if (this.renderPending) return;
+        this.renderPending = true;
+        requestAnimationFrame(() => {
+            this.renderPending = false;
+            this.render(false);
+        });
     }
     
-    render() {
+    render(forceMaskDirty = false) {
         if (!this.videoCanvas || !this.maskCanvas) return;
+        if (forceMaskDirty) this.maskDisplayDirty = true;
 
-        if (this.maskDisplayCtx && this.maskCanvas.width && this.maskCanvas.height) {
-            const source = this.maskCtx.getImageData(0, 0, this.width, this.height);
-            const tinted = this.maskDisplayCtx.createImageData(this.width, this.height);
-            this.maskColorSampler.fillStyle = this.maskColor;
-            this.maskColorSampler.fillRect(0, 0, 1, 1);
-            const rgb = this.maskColorSampler.getImageData(0, 0, 1, 1).data;
-            for (let i = 0; i < source.data.length; i += 4) {
-                tinted.data[i] = rgb[0];
-                tinted.data[i + 1] = rgb[1];
-                tinted.data[i + 2] = rgb[2];
-                tinted.data[i + 3] = source.data[i + 3];
-            }
-            this.maskDisplayCtx.putImageData(tinted, 0, 0);
+        if (this.viewMode === "overlay" && this.maskDisplayDirty &&
+            this.maskDisplayCtx && this.maskCanvas.width && this.maskCanvas.height) {
+            // 100% GPU compositing: copy alpha mask, tint via source-in fillRect. Zero CPU getImageData!
+            this.maskDisplayCtx.globalCompositeOperation = "copy";
+            this.maskDisplayCtx.drawImage(this.maskCanvas, 0, 0);
+            this.maskDisplayCtx.globalCompositeOperation = "source-in";
+            this.maskDisplayCtx.fillStyle = this.maskColor;
+            this.maskDisplayCtx.fillRect(0, 0, this.width, this.height);
+            this.maskDisplayCtx.globalCompositeOperation = "source-over";
+            this.maskDisplayDirty = false;
         }
         
         if (this.viewMode === "video") {

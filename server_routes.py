@@ -2,6 +2,7 @@ import os
 import io
 import time
 import json
+import struct
 import asyncio
 import base64
 import threading
@@ -121,6 +122,69 @@ def tensor_to_jpeg_bytes(tensor_img: torch.Tensor, quality=85) -> bytes:
     pil_img.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
 
+def get_or_build_scrub_pack(sess: dict, max_dim: int = 480, quality: int = 72) -> bytes:
+    """Encode all video + mask frames into one compact binary stream for 0ms scrubbing.
+
+    Binary layout:
+      b"VMEP" + [u32_le num_frames][u32_le thumb_w][u32_le thumb_h]
+      followed by num_frames * ([u32_le img_len][jpeg] + [u32_le mask_len][rgba_png])
+    """
+    images = sess["images"]
+    masks = sess["masks"]
+    B, H, W, _ = images.shape
+    scale = min(1.0, float(max_dim) / float(max(H, W, 1)))
+    tw = max(1, int(round(W * scale)))
+    th = max(1, int(round(H * scale)))
+
+    img_list = sess.get("scrub_img_jpegs")
+    if img_list is None or len(img_list) != B:
+        img_list = []
+        buf = io.BytesIO()
+        for start in range(0, B, 16):
+            batch = images[start:start + 16]
+            if (th, tw) != (H, W):
+                batch = F.interpolate(
+                    batch.permute(0, 3, 1, 2), size=(th, tw), mode="bilinear", align_corners=False
+                ).permute(0, 2, 3, 1)
+            np_batch = (batch.cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
+            for k in range(np_batch.shape[0]):
+                buf.seek(0)
+                buf.truncate(0)
+                Image.fromarray(np_batch[k]).save(buf, format="JPEG", quality=quality)
+                img_list.append(buf.getvalue())
+        sess["scrub_img_jpegs"] = img_list
+
+    mask_dict = sess.setdefault("scrub_mask_pngs", {})
+    missing = [i for i in range(B) if i not in mask_dict]
+    if missing:
+        buf = io.BytesIO()
+        rgba = np.empty((th, tw, 4), dtype=np.uint8)
+        rgba[..., :3] = 255
+        for start in range(0, len(missing), 16):
+            idxs = missing[start:start + 16]
+            mb = masks[idxs]
+            if (th, tw) != (H, W):
+                mb = F.interpolate(
+                    mb.unsqueeze(1), size=(th, tw), mode="bilinear", align_corners=False
+                ).squeeze(1)
+            np_mb = (mb.cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
+            for k, f_idx in enumerate(idxs):
+                rgba[..., 3] = np_mb[k]
+                buf.seek(0)
+                buf.truncate(0)
+                Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", compress_level=1)
+                mask_dict[f_idx] = buf.getvalue()
+
+    chunks = [b"VMEP", struct.pack("<III", B, tw, th)]
+    for i in range(B):
+        ib = img_list[i]
+        mb = mask_dict[i]
+        chunks.append(struct.pack("<I", len(ib)))
+        chunks.append(ib)
+        chunks.append(struct.pack("<I", len(mb)))
+        chunks.append(mb)
+    return b"".join(chunks)
+
 def tensor_mask_to_png_bytes(tensor_mask: torch.Tensor) -> bytes:
     """Convert [H, W] float tensor (0..1) to grayscale PNG bytes."""
     np_mask = (tensor_mask.cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
@@ -186,14 +250,15 @@ def save_cached_mask(node_dir: str, frame_idx: int, mask: torch.Tensor):
     Image.fromarray(np_mask, mode="L").save(save_path, compress_level=1)
 
 def invalidate_mask_bytes_cache(sess: dict, frame_indices=None):
-    cache = sess.get("mask_png_cache")
-    if not cache:
-        return
-    if frame_indices is None:
-        cache.clear()
-    else:
-        for idx in frame_indices:
-            cache.pop(idx, None)
+    for key in ("mask_png_cache", "scrub_mask_pngs"):
+        cache = sess.get(key)
+        if not cache:
+            continue
+        if frame_indices is None:
+            cache.clear()
+        else:
+            for idx in frame_indices:
+                cache.pop(idx, None)
 
 def translate_mask_tensor(mask: torch.Tensor, dx: int, dy: int) -> torch.Tensor:
     """Translate [H, W] mask by (dx, dy) and zero-fill boundaries."""
@@ -260,6 +325,14 @@ def register_routes():
             "flicker_indices": sess.get("flicker_indices", []),
             "version": sess.get("version", 0)
         })
+
+    async def get_scrub_pack(request):
+        req_id = request.rel_url.query.get("node_id", "")
+        node_id, sess = resolve_session(req_id)
+        if not sess:
+            return web.Response(status=404, text="Session not found")
+        pack_bytes = await asyncio.to_thread(get_or_build_scrub_pack, sess)
+        return web.Response(body=pack_bytes, content_type="application/octet-stream")
 
     async def get_frame(request):
         req_id = request.rel_url.query.get("node_id", "")
@@ -824,6 +897,7 @@ def register_routes():
     # Register both standard and /api prefixed routes
     for prefix in ["", "/api"]:
         routes.get(f"{prefix}/video_mask_editor/session")(get_session)
+        routes.get(f"{prefix}/video_mask_editor/scrub_pack")(get_scrub_pack)
         routes.get(f"{prefix}/video_mask_editor/frame")(get_frame)
         routes.post(f"{prefix}/video_mask_editor/save_frame")(save_frame)
         routes.post(f"{prefix}/video_mask_editor/apply_batch_operation")(apply_batch_operation)

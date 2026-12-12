@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import types
@@ -258,6 +259,47 @@ class MaskCacheTests(unittest.IsolatedAsyncioTestCase):
         ))
         decoded2 = Image.open(io.BytesIO(r_mask2.body))
         self.assertEqual(decoded2.getpixel((0, 0)), (255, 255, 255, 204))
+
+    async def test_scrub_pack_binary_format_and_mask_invalidation(self):
+        big_images = torch.rand((3, 600, 800, 3))
+        self.process("101", images=big_images)
+
+        r_pack1 = await self.handlers["scrub_pack"](BinaryRequest({"node_id": "101"}, b""))
+        self.assertEqual(r_pack1.status, 200)
+        blob = r_pack1.body
+        self.assertEqual(blob[:4], b"VMEP")
+        count, tw, th = struct.unpack("<III", blob[4:16])
+        self.assertEqual((count, tw, th), (3, 480, 360))
+
+        # Unpack frame 0 image + mask
+        off = 16
+        img_len = struct.unpack("<I", blob[off:off + 4])[0]
+        off += 4
+        img0 = Image.open(io.BytesIO(blob[off:off + img_len]))
+        off += img_len
+        self.assertEqual(img0.size, (480, 360))
+
+        mask_len = struct.unpack("<I", blob[off:off + 4])[0]
+        off += 4
+        mask0 = Image.open(io.BytesIO(blob[off:off + mask_len]))
+        self.assertEqual(mask0.size, (480, 360))
+        self.assertEqual(mask0.getpixel((0, 0))[3], 0)
+
+        # Edit frame 0 -> scrub_pack must serve updated mask for frame 0 while reusing cached video JPEGs
+        buf = io.BytesIO()
+        Image.new("RGBA", (800, 600), (255, 255, 255, 255)).save(buf, format="PNG")
+        await self.handlers["save_frame"](BinaryRequest(
+            {"node_id": "101", "frame_idx": "0"}, buf.getvalue(), "image/png"
+        ))
+        r_pack2 = await self.handlers["scrub_pack"](BinaryRequest({"node_id": "101"}, b""))
+        blob2 = r_pack2.body
+        off2 = 16
+        img_len2 = struct.unpack("<I", blob2[off2:off2 + 4])[0]
+        off2 += 4 + img_len2
+        mask_len2 = struct.unpack("<I", blob2[off2:off2 + 4])[0]
+        off2 += 4
+        mask0_updated = Image.open(io.BytesIO(blob2[off2:off2 + mask_len2]))
+        self.assertEqual(mask0_updated.getpixel((0, 0)), (255, 255, 255, 255))
 
 
 if __name__ == "__main__":

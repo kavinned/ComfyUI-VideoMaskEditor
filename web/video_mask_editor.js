@@ -12,6 +12,214 @@ const getApiURL = (path) => {
 // Global editor modal singleton
 let editorModalInstance = null;
 
+// Bilingual UI support (default "zh" to match upstream; toggleable per browser via node button)
+const VME_LANG_STORAGE_KEY = "vme_ui_lang";
+const VME_CJK_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+
+function getVmeLang() {
+    try {
+        return localStorage.getItem(VME_LANG_STORAGE_KEY) === "en" ? "en" : "zh";
+    } catch {
+        return "zh";
+    }
+}
+
+function setVmeLang(lang) {
+    const next = lang === "en" ? "en" : "zh";
+    try {
+        localStorage.setItem(VME_LANG_STORAGE_KEY, next);
+    } catch {}
+    return next;
+}
+
+const VME_EXACT_EN = {
+    "准备就绪": "Ready",
+    "▶️ 保存并继续运行": "▶️ Save & Continue",
+    "💾 保存编辑": "💾 Save Edits",
+    "⏳ 正在保存...": "⏳ Saving...",
+    "✅ 保存成功！": "✅ Saved!",
+    "✖ 关闭": "✖ Close",
+    "修补工具": "Repair Tools",
+    "🖌️ 画笔 (涂抹)": "🖌️ Brush (paint)",
+    "🧹 橡皮擦 (擦除)": "🧹 Eraser (erase)",
+    "🪄 魔棒选择": "🪄 Magic Wand",
+    "✥ 拖动遮罩": "✥ Move Mask",
+    "✋ 画布平移": "✋ Pan Canvas",
+    "帧克隆与操作": "Frame Clone & Actions",
+    "📋 继承上一帧": "📋 Copy Previous Frame",
+    "📋 继承下一帧": "📋 Copy Next Frame",
+    "🔄 平滑/羽化": "🔄 Smooth / Feather",
+    "🗑️ 清空当前帧": "🗑️ Clear Current Frame",
+    "🔁 重置当前帧": "🔁 Reset Current Frame",
+    "⚠️ 重置所有帧": "⚠️ Reset All Frames",
+    "全部": "All",
+    "永久遮罩缓存": "Persistent Mask Cache",
+    "🗃️ 管理已保存遮罩": "🗃️ Manage Saved Masks",
+    "参数设置": "Settings",
+    "画笔大小:": "Brush size:",
+    "魔棒参数": "Magic Wand",
+    "容差": "Tolerance",
+    "仅连续区域": "Contiguous only",
+    "添加到遮罩": "Add to mask",
+    "从遮罩删除": "Remove from mask",
+    "更改颜色": "Change color",
+    "颜色明度": "Brightness",
+    "颜色": "Color",
+    "遮罩透明度:": "Mask opacity:",
+    "视窗模式:": "View mode:",
+    "重叠模式 (Overlay)": "Overlay",
+    "纯遮罩 (Mask Only)": "Mask Only",
+    "纯原视频 (Video Only)": "Video Only",
+    "适应画布": "Fit to Canvas",
+    "🗃️ 已保存遮罩缓存": "🗃️ Saved Mask Caches",
+    "清空未锁定": "Clear Unlocked",
+    "清空中…": "Clearing…",
+    "清空所有未锁定的遮罩缓存，锁定项目会保留": "Clear all unlocked mask caches; locked items are kept",
+    "另存为独立缓存": "Save as Standalone Cache",
+    "保存中…": "Saving…",
+    "关闭": "Close",
+    "正在读取永久遮罩缓存…": "Loading persistent mask caches…",
+    "还没有已保存的遮罩缓存。编辑任意帧后会自动创建。": "No saved mask caches yet. One is created automatically after you edit any frame.",
+    "已锁定，批量清空时会保留": "Locked; kept when clearing all",
+    "锁定后，批量清空时会保留此遮罩": "Lock to keep this mask when clearing all",
+    "应用到当前": "Apply to Current",
+    "应用中…": "Applying…",
+    "删除": "Delete",
+    "上一帧 (左箭头)": "Previous frame (Left arrow)",
+    "下一帧 (右箭头)": "Next frame (Right arrow)",
+    "帧 1 / 1": "Frame 1 / 1",
+    "已选 1 帧": "1 frame selected",
+    "应用到选中帧": "Apply to selected frames",
+    "选择异常帧": "Select Flagged Frames",
+    "⚠️ 下一处闪烁帧": "⚠️ Next Flicker Frame",
+    "单击定位｜Shift 连选｜Ctrl 增减｜按住左键拖动刷选": "Click to seek | Shift range-select | Ctrl toggle | Drag to brush-select",
+    "位移: X: 0, Y: 0": "Offset: X: 0, Y: 0",
+    "⏸️ 执行已暂停 - 请修复遮罩后点击继续": "⏸️ Execution paused - fix masks, then click Continue",
+    "⏹️ 缓存就绪": "⏹️ Cache ready",
+    "🎬 打开遮罩修复编辑器": "🎬 Open Mask Repair Editor",
+    "状态": "Status",
+    "就绪 (等待运行)": "Ready (waiting for run)",
+};
+
+const VME_PATTERN_EN = [
+    [/🎬 视频遮罩修复编辑器/g, "🎬 Video Mask Repair Editor"],
+    [/分辨率: (\d+×\d+) \| 总帧数: (\d+) 帧/g, "Resolution: $1 | Total frames: $2"],
+    [/帧 (\d+) \/ (\d+) \(索引: (\d+)\)/g, "Frame $1 / $2 (index: $3)"],
+    [/已选 (\d+) 帧/g, "$1 frames selected"],
+    [/⚠️ 检测到 (\d+) 处疑似闪烁缺失/g, "⚠️ $1 suspected flicker/missing frames detected"],
+    [/位移: X: ([^,]+), Y: (.+)/g, "Offset: X: $1, Y: $2"],
+    [/画笔大小: (\d+px)/g, "Brush size: $1"],
+    [/保存位置：(.+?)。应用会覆盖当前视频中同索引、已保存的遮罩帧。/g, "Location: $1. Applying overwrites saved mask frames with the same index in the current video."],
+    [/无法读取遮罩缓存：/g, "Failed to read mask caches: "],
+    [/独立快照 /g, "Snapshot "],
+    [/视频缓存 /g, "Video cache "],
+    [/遮罩快照 /g, "Mask snapshot "],
+    [/节点 ([^·]+) · /g, "Node $1 · "],
+    [/(\d+) 个已编辑帧/g, "$1 edited frames"],
+    [/未知分辨率/g, "Unknown resolution"],
+    [/未知时间/g, "Unknown time"],
+    [/⏸️ 暂停修改中 \| /g, "⏸️ Paused for editing | "],
+    [/总帧: (\d+) \| 已编辑: (\d+)/g, "Frames: $1 | Edited: $2"],
+    [/ \| ⚠️ 闪烁: (\d+)/g, " | ⚠️ Flicker: $1"],
+    [/打开编辑器失败: /g, "Failed to open editor: "],
+    [/此缓存正在被节点使用，请在编辑器中使用“重置所有帧”清除当前编辑。/g, "This cache is in use by a node. Use \"Reset All Frames\" in the editor to clear current edits."],
+];
+
+function translateVmeText(text, lang = getVmeLang()) {
+    if (lang !== "en" || typeof text !== "string" || !VME_CJK_RE.test(text)) return text;
+    const trimmed = text.trim();
+    if (Object.prototype.hasOwnProperty.call(VME_EXACT_EN, trimmed)) {
+        return text.replace(trimmed, VME_EXACT_EN[trimmed]);
+    }
+    let out = text;
+    for (const [re, rep] of VME_PATTERN_EN) {
+        out = out.replace(re, rep);
+    }
+    return out;
+}
+
+let _vmeApplyingLang = false;
+
+function applyVmeLanguageToDom(root, lang = getVmeLang()) {
+    if (!root) return;
+    _vmeApplyingLang = true;
+    try {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let textNode;
+        while ((textNode = walker.nextNode())) {
+            const val = textNode.nodeValue;
+            if (!val) continue;
+            if (VME_CJK_RE.test(val)) {
+                textNode._vmeZh = val;
+            }
+            if (textNode._vmeZh !== undefined) {
+                const target = lang === "en" ? translateVmeText(textNode._vmeZh, "en") : textNode._vmeZh;
+                if (textNode.nodeValue !== target) textNode.nodeValue = target;
+            }
+        }
+        const titled = root.querySelectorAll("[title]");
+        titled.forEach((el) => {
+            const title = el.getAttribute("title");
+            if (title && VME_CJK_RE.test(title)) el._vmeTitleZh = title;
+            if (el._vmeTitleZh !== undefined) {
+                const target = lang === "en" ? translateVmeText(el._vmeTitleZh, "en") : el._vmeTitleZh;
+                if (el.getAttribute("title") !== target) el.setAttribute("title", target);
+            }
+        });
+    } finally {
+        _vmeApplyingLang = false;
+    }
+}
+
+function installVmeLanguageObserver(root) {
+    if (!root || root._vmeLangObserver) return;
+    const observer = new MutationObserver(() => {
+        if (_vmeApplyingLang || getVmeLang() !== "en") return;
+        applyVmeLanguageToDom(root, "en");
+    });
+    observer.observe(root, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["title"],
+    });
+    root._vmeLangObserver = observer;
+    applyVmeLanguageToDom(root);
+}
+
+function syncNodeLanguage(node, lang = getVmeLang()) {
+    if (!node) return;
+    if (node.openEditorWidget) {
+        node.openEditorWidget.name = lang === "en" ? "🎬 Open Mask Repair Editor" : "🎬 打开遮罩修复编辑器";
+    }
+    if (node.statusWidget) {
+        node.statusWidget.name = lang === "en" ? "Status" : "状态";
+        if (node._vmeLastStatusZh) {
+            node.statusWidget.value = translateVmeText(node._vmeLastStatusZh, lang);
+        } else if (node.statusWidget.value === "就绪 (等待运行)" || node.statusWidget.value === "Ready (waiting for run)") {
+            node.statusWidget.value = lang === "en" ? "Ready (waiting for run)" : "就绪 (等待运行)";
+        }
+    }
+    if (node.langToggleWidget) {
+        node.langToggleWidget.name = lang === "en" ? "🌐 Language: English (→ 中文)" : "🌐 语言: 中文 (→ EN)";
+    }
+}
+
+function toggleVmeLanguage() {
+    const next = setVmeLang(getVmeLang() === "en" ? "zh" : "en");
+    const nodes = app.graph?._nodes || app.graph?.nodes || [];
+    for (const n of nodes) {
+        if (n?.type === "VideoMaskEditor" || n?.comfyClass === "VideoMaskEditor" || n?.langToggleWidget) {
+            syncNodeLanguage(n, next);
+        }
+    }
+    if (editorModalInstance?.backdrop) {
+        applyVmeLanguageToDom(editorModalInstance.backdrop, next);
+    }
+    app.graph?.setDirtyCanvas?.(true, true);
+}
+
 class VideoMaskEditorDialog {
     constructor() {
         this.nodeId = null;
@@ -109,6 +317,7 @@ class VideoMaskEditorDialog {
         this.cachedContainerRect = null;
         
         this.createDOM();
+        installVmeLanguageObserver(this.backdrop);
         this.setupShortcuts();
     }
     
@@ -2459,7 +2668,7 @@ app.registerExtension({
                         editor.open(currentId);
                     } catch (e) {
                         console.error("[VideoMaskEditor] Error opening editor:", e);
-                        alert("打开编辑器失败: " + e.message);
+                        alert(translateVmeText("打开编辑器失败: " + e.message));
                     }
                 };
                 
@@ -2467,11 +2676,19 @@ app.registerExtension({
                 const btnWidget = this.addWidget("button", "🎬 打开遮罩修复编辑器", "", openEditorAction);
                 btnWidget.callback = openEditorAction;
                 btnWidget.serialize = false;
+                node.openEditorWidget = btnWidget;
                 
                 // Status label widget (read-only)
                 const statusWidget = this.addWidget("text", "状态", "就绪 (等待运行)", () => {});
                 statusWidget.serialize = false;
                 node.statusWidget = statusWidget;
+
+                // Language toggle button (non-serialized, appended last)
+                const langWidget = this.addWidget("button", "🌐 语言: 中文 (→ EN)", "", toggleVmeLanguage);
+                langWidget.callback = toggleVmeLanguage;
+                langWidget.serialize = false;
+                node.langToggleWidget = langWidget;
+                syncNodeLanguage(node);
 
                 // Hide aspect-ratio padding widgets unless mask_source === "Aspect ratio padding"
                 for (const wName of ["mask_source", "original_ratio"]) {
@@ -2511,7 +2728,8 @@ app.registerExtension({
                     let text = `总帧: ${data.num_frames} | 已编辑: ${editedCount}`;
                     if (flickerCount > 0) text += ` | ⚠️ 闪烁: ${flickerCount}`;
                     if (data.is_paused) text = `⏸️ 暂停修改中 | ` + text;
-                    node.statusWidget.value = text;
+                    node._vmeLastStatusZh = text;
+                    node.statusWidget.value = translateVmeText(text);
                     app.graph.setDirtyCanvas(true, false);
                 }
                 

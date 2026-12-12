@@ -2389,6 +2389,48 @@ class VideoMaskEditorDialog {
     }
 }
 
+function setNodeWidgetVisible(widget, visible) {
+    if (!widget) return;
+    if (!("_vmeOrigType" in widget)) {
+        widget._vmeOrigType = widget.type;
+        widget._vmeOrigComputeSize = widget.computeSize;
+    }
+    widget.hidden = !visible;
+    widget.options = widget.options || {};
+    widget.options.hidden = !visible;
+    widget.type = visible ? widget._vmeOrigType : "hidden";
+    widget.computeSize = visible
+        ? (widget._vmeOrigComputeSize || undefined)
+        : () => [0, -4];
+    for (const key of ["element", "inputEl"]) {
+        const el = widget[key];
+        if (el?.style) el.style.display = visible ? "" : "none";
+    }
+}
+
+function syncRatioWidgetsVisibility(node) {
+    if (!node?.widgets) return;
+    const findW = (name) => node.widgets.find((w) => w.name === name);
+    const maskSourceW = findW("mask_source");
+    const origRatioW = findW("original_ratio");
+    const ratioWidthW = findW("ratio_width");
+    const ratioHeightW = findW("ratio_height");
+    const alignmentW = findW("content_alignment");
+
+    const isRatioMode = maskSourceW?.value === "Aspect ratio padding";
+    const isCustom = isRatioMode && origRatioW?.value === "Custom";
+
+    setNodeWidgetVisible(origRatioW, isRatioMode);
+    setNodeWidgetVisible(alignmentW, isRatioMode);
+    setNodeWidgetVisible(ratioWidthW, isCustom);
+    setNodeWidgetVisible(ratioHeightW, isCustom);
+
+    const computed = node.computeSize();
+    const curW = Array.isArray(node.size) ? node.size[0] : node.size?.[0] || 320;
+    node.setSize([Math.max(320, curW), Math.max(140, computed[1])]);
+    app.graph?.setDirtyCanvas?.(true, true);
+}
+
 // Ensure singleton instance
 function getEditorDialog() {
     if (!editorModalInstance) {
@@ -2431,8 +2473,24 @@ app.registerExtension({
                 statusWidget.serialize = false;
                 node.statusWidget = statusWidget;
 
-                const computedSize = this.computeSize();
-                this.setSize([Math.max(320, computedSize[0]), Math.max(160, computedSize[1])]);
+                // Hide aspect-ratio padding widgets unless mask_source === "Aspect ratio padding"
+                for (const wName of ["mask_source", "original_ratio"]) {
+                    const w = this.widgets?.find((item) => item.name === wName);
+                    if (w) {
+                        const prevCb = w.callback;
+                        w.callback = function() {
+                            if (prevCb) prevCb.apply(this, arguments);
+                            syncRatioWidgetsVisibility(node);
+                        };
+                    }
+                }
+                syncRatioWidgetsVisibility(node);
+            };
+
+            const onConfigure = nodeType.prototype.onConfigure;
+            nodeType.prototype.onConfigure = function() {
+                if (onConfigure) onConfigure.apply(this, arguments);
+                syncRatioWidgetsVisibility(this);
             };
         }
     },

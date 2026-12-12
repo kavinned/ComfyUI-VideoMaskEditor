@@ -85,6 +85,10 @@ class VideoMaskEditorDialog {
         this.maskCanvasCache = new Map();
         this.editedIndices = new Set();
         this.flickerIndices = [];
+        this.flickerSet = new Set();
+        this.trackCells = [];
+        this.prevHighlightedFrame = -1;
+        this.prevSelectedFrames = new Set();
 
         // Render scheduling
         this.renderPending = false;
@@ -665,7 +669,7 @@ class VideoMaskEditorDialog {
                             if (!result.success) throw new Error(result.error || "应用失败");
                             this.editedIndices = new Set(result.edited_indices || []);
                             this.maskCanvasCache.clear();
-                            this.updateTrackStrip();
+                            this.updateTrackStrip(true);
                             await this.loadCurrentFrame();
                             alert(`已应用 ${result.applied_frames.length} 个遮罩帧。`);
                             overlay.remove();
@@ -716,7 +720,7 @@ class VideoMaskEditorDialog {
                 if ((result.cleared_active_node_ids || []).includes(String(this.nodeId))) {
                     this.editedIndices = new Set();
                     this.maskCanvasCache.clear();
-                    this.updateTrackStrip();
+                    this.updateTrackStrip(true);
                     await this.loadCurrentFrame();
                 }
                 alert(`已清空 ${result.deleted_count} 个遮罩缓存，保留 ${result.locked_count} 个已锁定缓存。`);
@@ -886,11 +890,15 @@ class VideoMaskEditorDialog {
         this.bottomBar.appendChild(this.trackContainer);
     }
     
-    updateTrackStrip() {
+    buildTrackStrip() {
         if (!this.trackContainer) return;
         this.trackContainer.innerHTML = "";
+        this.trackCells = [];
+        this.prevHighlightedFrame = -1;
+        this.prevSelectedFrames = new Set();
         if (this.numFrames <= 0) return;
-        
+
+        const frag = document.createDocumentFragment();
         for (let i = 0; i < this.numFrames; i++) {
             const cell = document.createElement("div");
             cell.dataset.frame = i;
@@ -898,22 +906,14 @@ class VideoMaskEditorDialog {
                 flex: 1; min-width: 1px; height: 100%; position: relative;
                 cursor: pointer; border-right: 1px solid rgba(255,255,255,0.04);
             `;
-            
-            if (this.selectedFrames.has(i)) cell.style.background = "rgba(163, 113, 247, 0.42)";
-            
-            // Mark edited frames with green dot
-            if (this.editedIndices.has(i)) {
-                const dot = document.createElement("div");
-                dot.style.cssText = `
-                    position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%);
-                    width: 5px; height: 5px; border-radius: 50%; background: #3fb950;
-                `;
-                cell.appendChild(dot);
-            }
-            
-            // Mark flicker frame with red warning indicator
-            if (this.flickerIndices.includes(i)) {
-                if (!this.selectedFrames.has(i)) cell.style.background = "rgba(218, 54, 51, 0.35)";
+            const dot = document.createElement("div");
+            dot.style.cssText = `
+                position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%);
+                width: 5px; height: 5px; border-radius: 50%; background: #3fb950; display: none;
+            `;
+            cell.appendChild(dot);
+
+            if (this.flickerSet.has(i)) {
                 const warn = document.createElement("div");
                 warn.style.cssText = `
                     position: absolute; top: 1px; left: 50%; transform: translateX(-50%);
@@ -923,17 +923,47 @@ class VideoMaskEditorDialog {
                 cell.appendChild(warn);
             }
 
-            // Current frame outline stays distinct from the selected-frame fill.
-            if (i === this.currentFrame) {
-                cell.style.boxShadow = "inset 0 0 0 2px #58a6ff";
-            }
-            
             cell.onmousedown = (e) => this.handleTimelineSelection(i, e);
             cell.onmouseenter = (e) => {
                 if (this.isSelectingFrames && (e.buttons & 1)) this.extendTimelineDrag(i);
             };
-            this.trackContainer.appendChild(cell);
+            this.trackCells.push({ cell, dot });
+            frag.appendChild(cell);
         }
+        this.trackContainer.appendChild(frag);
+        this.updateTrackStrip(true);
+    }
+
+    styleTrackCell(i) {
+        const entry = this.trackCells[i];
+        if (!entry) return;
+        const { cell, dot } = entry;
+        const isSelected = this.selectedFrames.has(i);
+        if (isSelected) cell.style.background = "rgba(163, 113, 247, 0.42)";
+        else if (this.flickerSet.has(i)) cell.style.background = "rgba(218, 54, 51, 0.35)";
+        else cell.style.background = "";
+        dot.style.display = this.editedIndices.has(i) ? "block" : "none";
+        cell.style.boxShadow = i === this.currentFrame ? "inset 0 0 0 2px #58a6ff" : "";
+    }
+
+    updateTrackStrip(full = false) {
+        if (!this.trackContainer) return;
+        if (this.trackCells.length !== this.numFrames) {
+            this.buildTrackStrip();
+            return;
+        }
+        if (full) {
+            for (let i = 0; i < this.numFrames; i++) this.styleTrackCell(i);
+        } else {
+            const dirty = new Set();
+            if (this.prevHighlightedFrame >= 0) dirty.add(this.prevHighlightedFrame);
+            dirty.add(this.currentFrame);
+            for (const f of this.prevSelectedFrames) dirty.add(f);
+            for (const f of this.selectedFrames) dirty.add(f);
+            for (const f of dirty) this.styleTrackCell(f);
+        }
+        this.prevHighlightedFrame = this.currentFrame;
+        this.prevSelectedFrames = new Set(this.selectedFrames);
         if (this.selectionBadge) this.selectionBadge.textContent = `已选 ${this.selectedFrames.size} 帧`;
     }
 
@@ -952,7 +982,6 @@ class VideoMaskEditorDialog {
             this.isSelectingFrames = true;
         }
         this.goToFrame(frameIdx);
-        this.updateTrackStrip();
     }
 
     extendTimelineDrag(frameIdx) {
@@ -1329,7 +1358,7 @@ class VideoMaskEditorDialog {
             targets.forEach(i => this.maskCanvasCache.delete(i));
             this.lastEditWasBatch = true;
             await this.loadCurrentFrame();
-            this.updateTrackStrip();
+            this.updateTrackStrip(true);
         } catch (err) {
             console.error("Batch mask operation failed:", err);
             alert("批量编辑失败: " + err.message);
@@ -1350,7 +1379,7 @@ class VideoMaskEditorDialog {
             this.editedIndices = new Set(res.edited_indices || []);
             this.lastEditWasBatch = false;
             await this.loadCurrentFrame();
-            this.updateTrackStrip();
+            this.updateTrackStrip(true);
         } catch (err) {
             console.error("Undo batch operation failed:", err);
         }
@@ -1467,7 +1496,7 @@ class VideoMaskEditorDialog {
         this.render(true);
         
         this.editedIndices.add(this.currentFrame);
-        this.updateTrackStrip();
+        this.styleTrackCell(this.currentFrame);
         
         fetch(getApiURL("/video_mask_editor/translate_mask"), {
             method: "POST",
@@ -1501,7 +1530,7 @@ class VideoMaskEditorDialog {
             this.render(true);
             
             this.editedIndices.add(this.currentFrame);
-            this.updateTrackStrip();
+            this.styleTrackCell(this.currentFrame);
             
             fetch(getApiURL("/video_mask_editor/copy_frame"), {
                 method: "POST",
@@ -1527,6 +1556,7 @@ class VideoMaskEditorDialog {
         this.maskCtx.drawImage(snap, 0, 0);
         this.maskCtx.restore();
         this.editedIndices.add(this.currentFrame);
+        this.styleTrackCell(this.currentFrame);
         this.render(true);
         this.saveCurrentFrameMask(false);
     }
@@ -1537,7 +1567,7 @@ class VideoMaskEditorDialog {
         this.maskCtx.clearRect(0, 0, this.width, this.height);
         this.render(true);
         this.editedIndices.add(this.currentFrame);
-        this.updateTrackStrip();
+        this.styleTrackCell(this.currentFrame);
         this.saveCurrentFrameMask(false);
     }
     
@@ -1558,7 +1588,7 @@ class VideoMaskEditorDialog {
                 this.editedIndices.delete(this.currentFrame);
                 this.maskCanvasCache.delete(this.currentFrame);
                 await this.loadCurrentFrame();
-                this.updateTrackStrip();
+                this.styleTrackCell(this.currentFrame);
             }
         } catch (e) {
             console.error("Reset frame error:", e);
@@ -1585,7 +1615,7 @@ class VideoMaskEditorDialog {
                 this.undoStack = [];
                 this.redoStack = [];
                 await this.loadCurrentFrame();
-                this.updateTrackStrip();
+                this.updateTrackStrip(true);
                 alert("已成功恢复初始遮罩！");
             } else {
                 alert("重置失败: " + (data.error || "未知错误"));
@@ -1679,6 +1709,7 @@ class VideoMaskEditorDialog {
             this.isPaused = data.status === "waiting_for_user";
             this.editedIndices = new Set(data.edited_indices || []);
             this.flickerIndices = data.flicker_indices || [];
+            this.flickerSet = new Set(this.flickerIndices);
             
             // Resize canvases
             this.videoCanvas.width = this.width;
@@ -1734,8 +1765,8 @@ class VideoMaskEditorDialog {
             // Fit to screen
             setTimeout(() => this.fitToScreen(), 50);
             
-            // Update timeline strip
-            this.updateTrackStrip();
+            // Build timeline strip
+            this.buildTrackStrip();
             
             // Load frame 0
             await this.goToFrame(0);
@@ -1877,7 +1908,7 @@ class VideoMaskEditorDialog {
         if (this.frameIndicator) {
             this.frameIndicator.textContent = `帧 ${idx + 1} / ${this.numFrames} (索引: ${idx})`;
         }
-        this.updateTrackStrip();
+        this.updateTrackStrip(false);
         await this.loadCurrentFrame();
     }
     

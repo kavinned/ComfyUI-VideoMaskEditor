@@ -89,6 +89,8 @@ class VideoMaskEditorDialog {
         // Render scheduling
         this.renderPending = false;
         this.maskDisplayDirty = true;
+        this.cachedViewportRect = null;
+        this.cachedContainerRect = null;
         
         this.createDOM();
         this.setupShortcuts();
@@ -220,9 +222,9 @@ class VideoMaskEditorDialog {
         // Cursor preview overlay
         this.cursorCircle = document.createElement("div");
         this.cursorCircle.style.cssText = `
-            position: absolute; border: 1.5px solid #fff; border-radius: 50%;
+            position: absolute; top: 0; left: 0; border: 1.5px solid #fff; border-radius: 50%;
             pointer-events: none; transform: translate(-50%, -50%); display: none;
-            box-shadow: 0 0 2px #000; z-index: 100;
+            box-shadow: 0 0 2px #000; z-index: 100; will-change: transform;
         `;
         this.viewport.appendChild(this.cursorCircle);
 
@@ -974,7 +976,7 @@ class VideoMaskEditorDialog {
             const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
             const newZoom = Math.max(0.1, Math.min(10.0, this.zoom * zoomFactor));
             
-            const rect = this.viewport.getBoundingClientRect();
+            const rect = this.getViewportRect(true);
             const mouseX = e.clientX - rect.left;
             const mouseY = e.clientY - rect.top;
             
@@ -984,6 +986,8 @@ class VideoMaskEditorDialog {
             
             this.updateTransform();
         }, { passive: false });
+
+        window.addEventListener("resize", () => this.invalidateRectCache());
         
         // Mouse Down
         this.viewport.addEventListener("mousedown", (e) => {
@@ -1010,6 +1014,7 @@ class VideoMaskEditorDialog {
             
             if (e.button !== 0) return;
             if (this.isApplyingOperation) return;
+            this.invalidateRectCache();
             
             const pt = this.getCanvasCoords(e);
             if (this.currentTool === "move") {
@@ -1050,6 +1055,7 @@ class VideoMaskEditorDialog {
         
         // Mouse Move
         window.addEventListener("mousemove", (e) => {
+            if (!this.backdrop || this.backdrop.style.display !== "flex") return;
             this.updateCursorPosition(e);
 
             if (this.isAdjustingBrushSize) {
@@ -1082,10 +1088,13 @@ class VideoMaskEditorDialog {
             }
             
             if (this.isDrawing) {
-                const pt = this.getCanvasCoords(e);
-                this.drawLine(this.lastDrawX, this.lastDrawY, pt.x, pt.y);
-                this.lastDrawX = pt.x;
-                this.lastDrawY = pt.y;
+                const events = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [e];
+                for (const ev of events) {
+                    const pt = this.getCanvasCoords(ev);
+                    this.drawLine(this.lastDrawX, this.lastDrawY, pt.x, pt.y);
+                    this.lastDrawX = pt.x;
+                    this.lastDrawY = pt.y;
+                }
             }
         });
         
@@ -1121,18 +1130,32 @@ class VideoMaskEditorDialog {
         });
     }
     
+    invalidateRectCache() {
+        this.cachedViewportRect = null;
+        this.cachedContainerRect = null;
+    }
+
+    getViewportRect(force = false) {
+        if (force || !this.cachedViewportRect) {
+            this.cachedViewportRect = this.viewport.getBoundingClientRect();
+        }
+        return this.cachedViewportRect;
+    }
+
     getCanvasCoords(e) {
-        if (!this.canvasContainer) return { x: 0, y: 0 };
-        const rect = this.canvasContainer.getBoundingClientRect();
+        if (!this.viewport) return { x: 0, y: 0 };
+        const rect = this.getViewportRect();
         return {
-            x: (e.clientX - rect.left) / this.zoom,
-            y: (e.clientY - rect.top) / this.zoom
+            x: (e.clientX - rect.left - this.panX) / this.zoom,
+            y: (e.clientY - rect.top - this.panY) / this.zoom
         };
     }
     
     updateTransform() {
         if (!this.canvasContainer) return;
         this.canvasContainer.style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+        this.cachedContainerRect = null;
+        this.updateCursorCircle();
     }
     
     fitToScreen() {
@@ -1148,16 +1171,14 @@ class VideoMaskEditorDialog {
     
     updateCursorPosition(e) {
         if (!this.cursorCircle || !this.viewport) return;
-        const rect = this.viewport.getBoundingClientRect();
+        const rect = this.getViewportRect();
         if (e.clientX >= rect.left && e.clientX <= rect.right &&
             e.clientY >= rect.top && e.clientY <= rect.bottom) {
             if (this.currentTool === "brush" || this.currentTool === "eraser") {
                 this.cursorCircle.style.display = "block";
-                this.cursorCircle.style.left = `${e.clientX - rect.left}px`;
-                this.cursorCircle.style.top = `${e.clientY - rect.top}px`;
-                const radius = (this.currentTool === "brush" ? this.brushSize : this.eraserSize) * this.zoom;
-                this.cursorCircle.style.width = `${radius * 2}px`;
-                this.cursorCircle.style.height = `${radius * 2}px`;
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                this.cursorCircle.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
                 return;
             }
         }
@@ -1191,7 +1212,7 @@ class VideoMaskEditorDialog {
 
     showBrushSizeIndicator(e) {
         if (!this.brushSizeIndicator || !this.viewport) return;
-        const rect = this.viewport.getBoundingClientRect();
+        const rect = this.getViewportRect();
         this.brushSizeIndicator.style.left = `${e.clientX - rect.left}px`;
         this.brushSizeIndicator.style.top = `${e.clientY - rect.top}px`;
         this.brushSizeIndicator.textContent = `画笔大小: ${this.getActiveBrushSize()}px`;
@@ -1210,7 +1231,9 @@ class VideoMaskEditorDialog {
         this.maskCtx.arc(x, y, radius, 0, Math.PI * 2);
         this.maskCtx.fill();
         this.maskCtx.restore();
-        this.drawPointOnContext(this.operationCtx, x, y, radius);
+        if (this.applyToSelection && this.selectedFrames.size > 1) {
+            this.drawPointOnContext(this.operationCtx, x, y, radius);
+        }
         
         this.scheduleRender(true);
     }
@@ -1231,7 +1254,9 @@ class VideoMaskEditorDialog {
         this.maskCtx.lineTo(x2, y2);
         this.maskCtx.stroke();
         this.maskCtx.restore();
-        this.drawLineOnContext(this.operationCtx, x1, y1, x2, y2, radius);
+        if (this.applyToSelection && this.selectedFrames.size > 1) {
+            this.drawLineOnContext(this.operationCtx, x1, y1, x2, y2, radius);
+        }
         
         this.scheduleRender(true);
     }
@@ -1632,6 +1657,7 @@ class VideoMaskEditorDialog {
         this.applyToSelection = false;
         this.lastEditWasBatch = false;
         this.isApplyingOperation = false;
+        this.invalidateRectCache();
         if (this.batchCheckbox) this.batchCheckbox.checked = false;
         
         try {

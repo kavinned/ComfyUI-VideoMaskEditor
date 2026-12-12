@@ -2,6 +2,7 @@ import os
 import io
 import time
 import json
+import asyncio
 import base64
 import threading
 import shutil
@@ -93,7 +94,7 @@ def detect_flicker_frames(masks: torch.Tensor) -> list[int]:
     if B < 3:
         return []
     
-    areas = [float(masks[i].sum().item()) for i in range(B)]
+    areas = masks.sum(dim=(1, 2)).tolist()
     flickers = []
     
     for i in range(B):
@@ -121,11 +122,21 @@ def tensor_to_jpeg_bytes(tensor_img: torch.Tensor, quality=85) -> bytes:
     return buf.getvalue()
 
 def tensor_mask_to_png_bytes(tensor_mask: torch.Tensor) -> bytes:
-    """Convert [H, W] float tensor (0..1) to PNG bytes."""
+    """Convert [H, W] float tensor (0..1) to grayscale PNG bytes."""
     np_mask = (tensor_mask.cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
     pil_mask = Image.fromarray(np_mask, mode="L")
     buf = io.BytesIO()
-    pil_mask.save(buf, format="PNG", compress_level=3)
+    pil_mask.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+def tensor_mask_to_alpha_png_bytes(tensor_mask: torch.Tensor) -> bytes:
+    """Convert [H, W] float tensor (0..1) to RGBA white+alpha PNG bytes ready for GPU canvas."""
+    alpha = (tensor_mask.cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
+    rgba = np.empty((*alpha.shape, 4), dtype=np.uint8)
+    rgba[..., :3] = 255
+    rgba[..., 3] = alpha
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 def base64_to_tensor_mask(b64_str: str, target_shape: tuple[int, int]) -> torch.Tensor:
@@ -156,7 +167,17 @@ def save_cached_mask(node_dir: str, frame_idx: int, mask: torch.Tensor):
     os.makedirs(node_dir, exist_ok=True)
     save_path = os.path.join(node_dir, f"frame_{frame_idx:05d}.png")
     np_mask = (mask.numpy().clip(0, 1) * 255).astype(np.uint8)
-    Image.fromarray(np_mask, mode="L").save(save_path)
+    Image.fromarray(np_mask, mode="L").save(save_path, compress_level=1)
+
+def invalidate_mask_bytes_cache(sess: dict, frame_indices=None):
+    cache = sess.get("mask_png_cache")
+    if not cache:
+        return
+    if frame_indices is None:
+        cache.clear()
+    else:
+        for idx in frame_indices:
+            cache.pop(idx, None)
 
 def translate_mask_tensor(mask: torch.Tensor, dx: int, dy: int) -> torch.Tensor:
     """Translate [H, W] mask by (dx, dy) and zero-fill boundaries."""
@@ -228,6 +249,7 @@ def register_routes():
         req_id = request.rel_url.query.get("node_id", "")
         frame_idx = int(request.rel_url.query.get("frame_idx", 0))
         frame_type = request.rel_url.query.get("type", "image")
+        fmt = request.rel_url.query.get("format", "")
         
         node_id, sess = resolve_session(req_id)
         if not sess:
@@ -237,12 +259,31 @@ def register_routes():
             return web.Response(status=400, text="Frame index out of range")
             
         if frame_type == "image":
-            img_tensor = sess["images"][frame_idx]
-            img_bytes = tensor_to_jpeg_bytes(img_tensor, quality=85)
-            return web.Response(body=img_bytes, content_type="image/jpeg")
-        else: # "mask"
+            jpeg_cache = sess.setdefault("jpeg_cache", {})
+            img_bytes = jpeg_cache.get(frame_idx)
+            if img_bytes is None:
+                img_tensor = sess["images"][frame_idx]
+                img_bytes = await asyncio.to_thread(tensor_to_jpeg_bytes, img_tensor, 85)
+                if len(jpeg_cache) >= 256:
+                    jpeg_cache.pop(next(iter(jpeg_cache)))
+                jpeg_cache[frame_idx] = img_bytes
+            return web.Response(
+                body=img_bytes,
+                content_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
+        else:  # "mask"
             mask_tensor = sess["masks"][frame_idx]
-            mask_bytes = tensor_mask_to_png_bytes(mask_tensor)
+            if fmt == "alpha":
+                mask_cache = sess.setdefault("mask_png_cache", {})
+                mask_bytes = mask_cache.get(frame_idx)
+                if mask_bytes is None:
+                    mask_bytes = await asyncio.to_thread(tensor_mask_to_alpha_png_bytes, mask_tensor)
+                    if len(mask_cache) >= 256:
+                        mask_cache.pop(next(iter(mask_cache)))
+                    mask_cache[frame_idx] = mask_bytes
+            else:
+                mask_bytes = await asyncio.to_thread(tensor_mask_to_png_bytes, mask_tensor)
             return web.Response(body=mask_bytes, content_type="image/png")
 
     async def save_frame(request):
@@ -269,12 +310,11 @@ def register_routes():
                 
             sess["edited_indices"].add(frame_idx)
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, [frame_idx])
             
             node_dir = sess.get("disk_cache_dir", get_disk_cache_dir(node_id, sess.get("video_hash")))
-            save_path = os.path.join(node_dir, f"frame_{frame_idx:05d}.png")
-            np_mask = (new_mask.numpy().clip(0, 1) * 255).astype(np.uint8)
-            Image.fromarray(np_mask, mode="L").save(save_path)
-            write_cache_metadata(node_dir, node_id, sess)
+            await asyncio.to_thread(save_cached_mask, node_dir, frame_idx, new_mask)
+            await asyncio.to_thread(write_cache_metadata, node_dir, node_id, sess)
             
             return web.json_response({
                 "success": True,
@@ -325,6 +365,7 @@ def register_routes():
             if len(history) > 10:
                 history.pop(0)
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, frame_indices)
             write_cache_metadata(node_dir, node_id, sess)
             return web.json_response({
                 "success": True,
@@ -361,6 +402,7 @@ def register_routes():
                     os.remove(save_path)
             sess["edited_indices"] = set(edited_before)
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, restored)
             write_cache_metadata(node_dir, node_id, sess)
             return web.json_response({
                 "success": True,
@@ -394,12 +436,11 @@ def register_routes():
                 
             sess["edited_indices"].add(target_frame)
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, [target_frame])
             
             node_dir = sess.get("disk_cache_dir", get_disk_cache_dir(node_id, sess.get("video_hash")))
-            save_path = os.path.join(node_dir, f"frame_{target_frame:05d}.png")
-            np_mask = (sess["masks"][target_frame].numpy().clip(0, 1) * 255).astype(np.uint8)
-            Image.fromarray(np_mask, mode="L").save(save_path)
-            write_cache_metadata(node_dir, node_id, sess)
+            await asyncio.to_thread(save_cached_mask, node_dir, target_frame, sess["masks"][target_frame])
+            await asyncio.to_thread(write_cache_metadata, node_dir, node_id, sess)
             
             return web.json_response({
                 "success": True,
@@ -436,12 +477,11 @@ def register_routes():
                 
             sess["edited_indices"].add(frame_idx)
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, [frame_idx])
             
             node_dir = sess.get("disk_cache_dir", get_disk_cache_dir(node_id, sess.get("video_hash")))
-            save_path = os.path.join(node_dir, f"frame_{frame_idx:05d}.png")
-            np_mask = (shifted_mask.numpy().clip(0, 1) * 255).astype(np.uint8)
-            Image.fromarray(np_mask, mode="L").save(save_path)
-            write_cache_metadata(node_dir, node_id, sess)
+            await asyncio.to_thread(save_cached_mask, node_dir, frame_idx, shifted_mask)
+            await asyncio.to_thread(write_cache_metadata, node_dir, node_id, sess)
             
             return web.json_response({
                 "success": True,
@@ -473,6 +513,7 @@ def register_routes():
                 
             sess["edited_indices"].discard(frame_idx)
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, [frame_idx])
             
             node_dir = sess.get("disk_cache_dir", get_disk_cache_dir(node_id, sess.get("video_hash")))
             save_path = os.path.join(node_dir, f"frame_{frame_idx:05d}.png")
@@ -504,6 +545,7 @@ def register_routes():
             sess["masks"] = sess["original_masks"].clone()
             sess["edited_indices"].clear()
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess)
             
             node_dir = sess.get("disk_cache_dir", get_disk_cache_dir(node_id, sess.get("video_hash")))
             if os.path.exists(node_dir):
@@ -661,6 +703,7 @@ def register_routes():
                 applied.append(frame_idx)
 
             sess["version"] = sess.get("version", 0) + 1
+            invalidate_mask_bytes_cache(sess, applied)
             write_cache_metadata(target_dir, node_id, sess)
             return web.json_response({
                 "success": True,
@@ -737,6 +780,7 @@ def register_routes():
                     active_sess["masks"] = active_sess["original_masks"].clone()
                     active_sess["edited_indices"].clear()
                     active_sess["version"] = active_sess.get("version", 0) + 1
+                    invalidate_mask_bytes_cache(active_sess)
                     cleared_active_node_ids.append(str(node_id))
                 shutil.rmtree(cache_dir)
                 deleted_count += 1

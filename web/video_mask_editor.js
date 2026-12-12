@@ -80,9 +80,10 @@ class VideoMaskEditorDialog {
         this.playFps = 12;
         this.playTimer = null;
         
-        // Frame caches: Map<frameIdx, Image / HTMLCanvasElement>
+        // Frame caches: bounded LRU Maps
         this.imageCache = new Map();
         this.maskCanvasCache = new Map();
+        this.maxFrameCache = 64;
         this.editedIndices = new Set();
         this.flickerIndices = [];
         this.flickerSet = new Set();
@@ -90,9 +91,11 @@ class VideoMaskEditorDialog {
         this.prevHighlightedFrame = -1;
         this.prevSelectedFrames = new Set();
 
-        // Render scheduling
+        // Render & network scheduling
         this.renderPending = false;
         this.maskDisplayDirty = true;
+        this.pendingTargetFrame = null;
+        this.isLoadingFrame = false;
         this.cachedViewportRect = null;
         this.cachedContainerRect = null;
         
@@ -668,7 +671,7 @@ class VideoMaskEditorDialog {
                             const result = await response.json();
                             if (!result.success) throw new Error(result.error || "应用失败");
                             this.editedIndices = new Set(result.edited_indices || []);
-                            this.maskCanvasCache.clear();
+                            this.clearBitmapMap(this.maskCanvasCache);
                             this.updateTrackStrip(true);
                             await this.loadCurrentFrame();
                             alert(`已应用 ${result.applied_frames.length} 个遮罩帧。`);
@@ -719,7 +722,7 @@ class VideoMaskEditorDialog {
                 if (!result.success) throw new Error(result.error || "清空失败");
                 if ((result.cleared_active_node_ids || []).includes(String(this.nodeId))) {
                     this.editedIndices = new Set();
-                    this.maskCanvasCache.clear();
+                    this.clearBitmapMap(this.maskCanvasCache);
                     this.updateTrackStrip(true);
                     await this.loadCurrentFrame();
                 }
@@ -1355,7 +1358,7 @@ class VideoMaskEditorDialog {
             const res = await resp.json();
             if (!res.success) throw new Error(res.error || "批量操作失败");
             this.editedIndices = new Set(res.edited_indices);
-            targets.forEach(i => this.maskCanvasCache.delete(i));
+            targets.forEach(i => this.deleteCachedBitmap(this.maskCanvasCache, i));
             this.lastEditWasBatch = true;
             await this.loadCurrentFrame();
             this.updateTrackStrip(true);
@@ -1375,7 +1378,7 @@ class VideoMaskEditorDialog {
             });
             const res = await resp.json();
             if (!res.success) throw new Error(res.error || "无法撤销批量操作");
-            (res.frame_indices || []).forEach(i => this.maskCanvasCache.delete(i));
+            (res.frame_indices || []).forEach(i => this.deleteCachedBitmap(this.maskCanvasCache, i));
             this.editedIndices = new Set(res.edited_indices || []);
             this.lastEditWasBatch = false;
             await this.loadCurrentFrame();
@@ -1493,6 +1496,7 @@ class VideoMaskEditorDialog {
         
         this.maskCtx.clearRect(0, 0, this.width, this.height);
         this.maskCtx.drawImage(tempCanvas, dx, dy);
+        this.setCachedMask(this.currentFrame, this.cloneMaskSurface());
         this.render(true);
         
         this.editedIndices.add(this.currentFrame);
@@ -1527,6 +1531,7 @@ class VideoMaskEditorDialog {
         if (srcCanvas && this.maskCtx) {
             this.maskCtx.clearRect(0, 0, this.width, this.height);
             this.maskCtx.drawImage(srcCanvas, 0, 0, this.width, this.height);
+            this.setCachedMask(this.currentFrame, this.cloneMaskSurface());
             this.render(true);
             
             this.editedIndices.add(this.currentFrame);
@@ -1586,7 +1591,7 @@ class VideoMaskEditorDialog {
             const data = await resp.json();
             if (data.success) {
                 this.editedIndices.delete(this.currentFrame);
-                this.maskCanvasCache.delete(this.currentFrame);
+                this.deleteCachedBitmap(this.maskCanvasCache, this.currentFrame);
                 await this.loadCurrentFrame();
                 this.styleTrackCell(this.currentFrame);
             }
@@ -1610,8 +1615,7 @@ class VideoMaskEditorDialog {
             const data = await resp.json();
             if (data.success) {
                 this.editedIndices.clear();
-                this.maskCanvasCache.clear();
-                this.imageCache.clear();
+                this.clearBitmapMap(this.maskCanvasCache);
                 this.undoStack = [];
                 this.redoStack = [];
                 await this.loadCurrentFrame();
@@ -1677,11 +1681,13 @@ class VideoMaskEditorDialog {
         this.backdrop.style.zIndex = "999999";
         
         // Reset state
-        this.imageCache.clear();
-        this.maskCanvasCache.clear();
+        this.clearBitmapMap(this.imageCache);
+        this.clearBitmapMap(this.maskCanvasCache);
         this.undoStack = [];
         this.redoStack = [];
         this.currentFrame = 0;
+        this.pendingTargetFrame = null;
+        this.isLoadingFrame = false;
         this.selectedFrames = new Set([0]);
         this.selectionAnchor = 0;
         this.applyToSelection = false;
@@ -1798,6 +1804,46 @@ class VideoMaskEditorDialog {
         }
     }
     
+    deleteCachedBitmap(map, key) {
+        const old = map.get(key);
+        if (old && typeof old.close === "function") old.close();
+        map.delete(key);
+    }
+
+    clearBitmapMap(map) {
+        for (const val of map.values()) {
+            if (val && typeof val.close === "function") val.close();
+        }
+        map.clear();
+    }
+
+    setLru(map, key, value) {
+        if (map.has(key)) {
+            const prev = map.get(key);
+            if (prev && prev !== value && typeof prev.close === "function") prev.close();
+            map.delete(key);
+        }
+        map.set(key, value);
+        while (map.size > this.maxFrameCache) {
+            const oldest = map.keys().next().value;
+            const evicted = map.get(oldest);
+            map.delete(oldest);
+            if (evicted && typeof evicted.close === "function") evicted.close();
+        }
+    }
+
+    getLru(map, key) {
+        if (!map.has(key)) return undefined;
+        const val = map.get(key);
+        map.delete(key);
+        map.set(key, val);
+        return val;
+    }
+
+    setCachedMask(frameIdx, surface) {
+        this.setLru(this.maskCanvasCache, frameIdx, surface);
+    }
+
     async saveCurrentFrameMask(notify = false) {
         if (!this.width || !this.height || !this.nodeId || !this.maskCanvas) return;
         
@@ -1854,46 +1900,70 @@ class VideoMaskEditorDialog {
         }
     }
     
-    async getOrLoadImage(idx) {
-        if (this.imageCache.has(idx)) return this.imageCache.get(idx);
-        return new Promise((resolve) => {
-            const img = new Image();
-            img.onload = () => {
-                this.imageCache.set(idx, img);
-                resolve(img);
-            };
-            img.onerror = () => resolve(null);
-            img.src = getApiURL(`/video_mask_editor/frame?node_id=${this.nodeId}&frame_idx=${idx}&type=image&rand=${Math.random()}`);
-        });
+    async getOrLoadImage(idx, signal = undefined) {
+        const cached = this.getLru(this.imageCache, idx);
+        if (cached) return cached;
+        const vHash = encodeURIComponent(this.sessionData?.video_hash || "");
+        const url = getApiURL(`/video_mask_editor/frame?node_id=${encodeURIComponent(this.nodeId)}&frame_idx=${idx}&type=image&v=${vHash}`);
+        try {
+            const resp = await fetch(url, { signal });
+            if (!resp.ok) return null;
+            const blob = await resp.blob();
+            const bitmap = typeof createImageBitmap === "function"
+                ? await createImageBitmap(blob)
+                : await this.blobToImage(blob);
+            this.setLru(this.imageCache, idx, bitmap);
+            return bitmap;
+        } catch (err) {
+            if (err?.name !== "AbortError") console.error("Image load failed:", err);
+            return null;
+        }
     }
     
-    async getOrLoadMaskCanvas(idx) {
-        if (this.maskCanvasCache.has(idx)) return this.maskCanvasCache.get(idx);
+    async getOrLoadMaskCanvas(idx, signal = undefined) {
+        const cached = this.getLru(this.maskCanvasCache, idx);
+        if (cached) return cached;
+        const ver = this.sessionData?.version ?? 0;
+        const url = getApiURL(`/video_mask_editor/frame?node_id=${encodeURIComponent(this.nodeId)}&frame_idx=${idx}&type=mask&format=alpha&v=${ver}_${this.editedIndices.has(idx) ? 1 : 0}_${Date.now()}`);
+        try {
+            const resp = await fetch(url, { signal, cache: "no-store" });
+            if (!resp.ok) return null;
+            const blob = await resp.blob();
+            const bitmap = typeof createImageBitmap === "function"
+                ? await createImageBitmap(blob)
+                : await this.blobToImage(blob);
+            this.setLru(this.maskCanvasCache, idx, bitmap);
+            return bitmap;
+        } catch (err) {
+            if (err?.name !== "AbortError") console.error("Mask load failed:", err);
+            return null;
+        }
+    }
+
+    blobToImage(blob) {
         return new Promise((resolve) => {
+            const url = URL.createObjectURL(blob);
             const img = new Image();
             img.onload = () => {
-                const c = document.createElement("canvas");
-                c.width = this.width;
-                c.height = this.height;
-                const ctx = c.getContext("2d");
-                
-                ctx.drawImage(img, 0, 0);
-                const idata = ctx.getImageData(0, 0, this.width, this.height);
-                const d = idata.data;
-                for (let i = 0; i < d.length; i += 4) {
-                    const val = d[i];
-                    d[i] = 255;
-                    d[i + 1] = 255;
-                    d[i + 2] = 255;
-                    d[i + 3] = val;
-                }
-                ctx.putImageData(idata, 0, 0);
-                this.maskCanvasCache.set(idx, c);
-                resolve(c);
+                URL.revokeObjectURL(url);
+                resolve(img);
             };
-            img.onerror = () => resolve(null);
-            img.src = getApiURL(`/video_mask_editor/frame?node_id=${this.nodeId}&frame_idx=${idx}&type=mask&rand=${Math.random()}`);
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                resolve(null);
+            };
+            img.src = url;
         });
+    }
+
+    prefetchNeighbors(centerIdx) {
+        const neighbors = [centerIdx + 1, centerIdx - 1, centerIdx + 2];
+        for (const n of neighbors) {
+            if (n >= 0 && n < this.numFrames) {
+                if (!this.imageCache.has(n)) this.getOrLoadImage(n);
+                if (!this.maskCanvasCache.has(n)) this.getOrLoadMaskCanvas(n);
+            }
+        }
     }
     
     async goToFrame(idx) {
@@ -1909,23 +1979,50 @@ class VideoMaskEditorDialog {
             this.frameIndicator.textContent = `帧 ${idx + 1} / ${this.numFrames} (索引: ${idx})`;
         }
         this.updateTrackStrip(false);
-        await this.loadCurrentFrame();
+        await this.requestFullResFrame(idx);
+    }
+
+    async requestFullResFrame(idx) {
+        this.pendingTargetFrame = idx;
+        if (this.isLoadingFrame) return;
+
+        this.isLoadingFrame = true;
+        try {
+            while (this.pendingTargetFrame !== null) {
+                const target = this.pendingTargetFrame;
+                this.pendingTargetFrame = null;
+                await this.loadFrameAt(target);
+            }
+            if (!this.isPlaying) {
+                this.prefetchNeighbors(this.currentFrame);
+            }
+        } finally {
+            this.isLoadingFrame = false;
+        }
     }
     
     async loadCurrentFrame() {
-        const [img, maskC] = await Promise.all([
-            this.getOrLoadImage(this.currentFrame),
-            this.getOrLoadMaskCanvas(this.currentFrame)
+        await this.loadFrameAt(this.currentFrame);
+    }
+
+    async loadFrameAt(targetIdx) {
+        const [img, maskSurface] = await Promise.all([
+            this.getOrLoadImage(targetIdx),
+            this.getOrLoadMaskCanvas(targetIdx)
         ]);
-        
-        if (this.videoCtx) {
-            this.videoCtx.clearRect(0, 0, this.width, this.height);
-            if (img) this.videoCtx.drawImage(img, 0, 0);
+        if (this.currentFrame !== targetIdx ||
+            (this.pendingTargetFrame !== null && this.pendingTargetFrame !== targetIdx)) {
+            return;
         }
         
-        if (this.maskCtx) {
+        if (this.videoCtx && img) {
+            this.videoCtx.clearRect(0, 0, this.width, this.height);
+            this.videoCtx.drawImage(img, 0, 0, this.width, this.height);
+        }
+        
+        if (this.maskCtx && maskSurface) {
             this.maskCtx.clearRect(0, 0, this.width, this.height);
-            if (maskC) this.maskCtx.drawImage(maskC, 0, 0);
+            this.maskCtx.drawImage(maskSurface, 0, 0, this.width, this.height);
         }
         
         this.undoStack = [];
